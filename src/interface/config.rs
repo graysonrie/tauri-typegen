@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 #[derive(Error, Debug)]
@@ -93,6 +93,45 @@ fn default_field_case() -> String {
     "snake_case".to_string()
 }
 
+/// Resolve a possibly-relative path against a base directory.
+/// Absolute paths are returned unchanged. Relative results are lexically
+/// normalized so `src-tauri/../src/generated` becomes `src/generated`.
+fn resolve_path_against(base_dir: &Path, path: &str) -> String {
+    let p = Path::new(path);
+    if p.is_absolute() {
+        return path.to_string();
+    }
+    normalize_path(&base_dir.join(p))
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Lexically normalize `.` and `..` components without touching the filesystem.
+fn normalize_path(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::ParentDir => {
+                if !normalized.pop() {
+                    normalized.push(component);
+                }
+            }
+            std::path::Component::CurDir => {}
+            other => normalized.push(other),
+        }
+    }
+    normalized
+}
+
+/// Directory containing `config_file`, or `.` if the path has no parent.
+fn config_file_base_dir(config_file: &Path) -> PathBuf {
+    config_file
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
 impl Default for GenerateConfig {
     fn default() -> Self {
         Self {
@@ -120,8 +159,8 @@ impl GenerateConfig {
 
     /// Load configuration from a file
     pub fn from_file<P: AsRef<Path>>(path: P) -> Result<Self, ConfigError> {
+        let path = path.as_ref();
         let is_tauri_config = path
-            .as_ref()
             .file_name()
             .and_then(|n| n.to_str())
             .map(|n| n == "tauri.conf.json")
@@ -138,13 +177,25 @@ impl GenerateConfig {
             })
         } else {
             let content = fs::read_to_string(path)?;
-            let config: Self = serde_json::from_str(&content)?;
+            let mut config: Self = serde_json::from_str(&content)?;
+            // Standalone configs resolve relative paths against the config file's directory
+            // so the same file works regardless of process cwd.
+            config.resolve_paths_relative_to_config_dir(path);
             Ok(config)
         }
     }
 
+    /// Resolve relative `project_path` / `output_path` against the directory that
+    /// contains the config file they were loaded from.
+    pub fn resolve_paths_relative_to_config_dir(&mut self, config_file: &Path) {
+        let base_dir = config_file_base_dir(config_file);
+        self.project_path = resolve_path_against(&base_dir, &self.project_path);
+        self.output_path = resolve_path_against(&base_dir, &self.output_path);
+    }
+
     /// Load configuration from Tauri configuration file
     pub fn from_tauri_config<P: AsRef<Path>>(path: P) -> Result<Option<Self>, ConfigError> {
+        let path = path.as_ref();
         let content = fs::read_to_string(path)?;
         let tauri_config: serde_json::Value = serde_json::from_str(&content)?;
 
@@ -171,8 +222,12 @@ impl GenerateConfig {
                     None
                 };
 
+                let mut project_path_from_config = false;
+                let mut output_path_from_config = false;
+
                 if let Some(p) = get_string(&["projectPath", "project_path"]) {
                     config.project_path = p;
+                    project_path_from_config = true;
                 }
                 if let Some(o) = get_string(&[
                     "outputPath",
@@ -181,6 +236,7 @@ impl GenerateConfig {
                     "generated_path",
                 ]) {
                     config.output_path = o;
+                    output_path_from_config = true;
                 }
                 if let Some(v) = get_string(&["validationLibrary", "validation_library"]) {
                     config.validation_library = v;
@@ -233,6 +289,17 @@ impl GenerateConfig {
                 }
                 if let Some(f) = get_string(&["defaultFieldCase", "default_field_case"]) {
                     config.default_field_case = f;
+                }
+
+                // Paths written for cwd=src-tauri (e.g. projectPath: ".", outputPath:
+                // "../src/generated") must resolve against the config file directory so
+                // `cargo tauri-typegen generate` works from the app root as well.
+                let base_dir = config_file_base_dir(path);
+                if project_path_from_config {
+                    config.project_path = resolve_path_against(&base_dir, &config.project_path);
+                }
+                if output_path_from_config {
+                    config.output_path = resolve_path_against(&base_dir, &config.output_path);
                 }
 
                 return Ok(Some(config));
@@ -444,8 +511,107 @@ mod tests {
         config.save_to_file(temp_file.path()).unwrap();
 
         let loaded_config = GenerateConfig::from_file(temp_file.path()).unwrap();
-        assert_eq!(loaded_config.output_path, "./test");
+        assert_eq!(
+            Path::new(&loaded_config.output_path),
+            temp_file.path().parent().unwrap().join("test")
+        );
         assert!(loaded_config.is_verbose());
+    }
+
+    #[test]
+    fn test_from_tauri_config_resolves_paths_relative_to_config_dir() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let src_tauri = temp_dir.path().join("src-tauri");
+        std::fs::create_dir_all(&src_tauri).unwrap();
+
+        let tauri_conf_path = src_tauri.join("tauri.conf.json");
+        let config_content = serde_json::json!({
+            "plugins": {
+                "typegen": {
+                    "projectPath": ".",
+                    "outputPath": "../src/generated",
+                    "validationLibrary": "none"
+                }
+            }
+        });
+        fs::write(
+            &tauri_conf_path,
+            serde_json::to_string_pretty(&config_content).unwrap(),
+        )
+        .unwrap();
+
+        let config = GenerateConfig::from_tauri_config(&tauri_conf_path)
+            .unwrap()
+            .expect("typegen config should be present");
+
+        assert_eq!(Path::new(&config.project_path), src_tauri);
+        assert_eq!(
+            Path::new(&config.output_path),
+            temp_dir.path().join("src").join("generated")
+        );
+    }
+
+    #[test]
+    fn test_from_tauri_config_leaves_omitted_paths_as_cwd_defaults() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let src_tauri = temp_dir.path().join("src-tauri");
+        std::fs::create_dir_all(&src_tauri).unwrap();
+
+        let tauri_conf_path = src_tauri.join("tauri.conf.json");
+        let config_content = serde_json::json!({
+            "plugins": {
+                "typegen": {
+                    "validationLibrary": "zod"
+                }
+            }
+        });
+        fs::write(
+            &tauri_conf_path,
+            serde_json::to_string_pretty(&config_content).unwrap(),
+        )
+        .unwrap();
+
+        let config = GenerateConfig::from_tauri_config(&tauri_conf_path)
+            .unwrap()
+            .expect("typegen config should be present");
+
+        // Omitted paths stay as cwd-oriented defaults (not rebased onto src-tauri)
+        assert_eq!(config.project_path, "./src-tauri");
+        assert_eq!(config.output_path, "./src/generated");
+        assert_eq!(config.validation_library, "zod");
+    }
+
+    #[test]
+    fn test_from_tauri_config_preserves_absolute_paths() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let src_tauri = temp_dir.path().join("src-tauri");
+        let abs_project = temp_dir.path().join("custom-src");
+        std::fs::create_dir_all(&src_tauri).unwrap();
+        std::fs::create_dir_all(&abs_project).unwrap();
+
+        let tauri_conf_path = src_tauri.join("tauri.conf.json");
+        let abs_output = temp_dir.path().join("abs-out");
+        let config_content = serde_json::json!({
+            "plugins": {
+                "typegen": {
+                    "projectPath": abs_project.to_string_lossy(),
+                    "outputPath": abs_output.to_string_lossy(),
+                    "validationLibrary": "none"
+                }
+            }
+        });
+        fs::write(
+            &tauri_conf_path,
+            serde_json::to_string_pretty(&config_content).unwrap(),
+        )
+        .unwrap();
+
+        let config = GenerateConfig::from_tauri_config(&tauri_conf_path)
+            .unwrap()
+            .expect("typegen config should be present");
+
+        assert_eq!(Path::new(&config.project_path), abs_project);
+        assert_eq!(Path::new(&config.output_path), abs_output);
     }
 
     #[test]

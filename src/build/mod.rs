@@ -384,7 +384,10 @@ mod tests {
         let config = build_system.load_configuration(&project_info).unwrap();
 
         assert_eq!(config.validation_library, "zod");
-        assert_eq!(config.output_path, "./custom-output");
+        assert_eq!(
+            Path::new(&config.output_path),
+            temp_dir.path().join("custom-output")
+        );
     }
 
     #[test]
@@ -415,7 +418,10 @@ mod tests {
         let config = build_system.load_configuration(&project_info).unwrap();
 
         assert_eq!(config.validation_library, "zod");
-        assert_eq!(config.output_path, "./standalone-output");
+        assert_eq!(
+            Path::new(&config.output_path),
+            temp_dir.path().join("standalone-output")
+        );
     }
 
     #[test]

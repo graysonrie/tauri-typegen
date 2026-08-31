@@ -6,6 +6,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.3] - 2026-08-31
+
+### Fixed
+- **Config Paths Relative to Config File**: `projectPath` / `outputPath` (and snake_case variants) loaded from `tauri.conf.json` or a standalone config file are resolved against that file's directory, not the process cwd
+  - Matches the documented `projectPath: "."` / `outputPath: "../src/generated"` layout whether you run from the app root or from `src-tauri`
+  - Absolute paths are left unchanged; omitted paths in `plugins.typegen` still use the cwd-oriented defaults
+  - Explicit CLI `-p` / `-o` overrides remain cwd-relative
+- **Aliased Tauri Command Parameters**: Type aliases to Tauri-injected types (e.g. `type AppSaveState<'a> = State<'a, Arc<T>>`) are resolved and skipped when generating command Params
+
 ## [0.5.2] - 2026-06-21
 
 ### Fixed
